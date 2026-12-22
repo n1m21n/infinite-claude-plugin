@@ -8,13 +8,17 @@ Field and 2D JavaScript sketches, and render stills, frame sequences, video and
 audio measurements. Everything runs locally; nothing is sent anywhere.
 """
 
+import atexit
+import collections
 import json
 import os
 import platform
+import queue
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 VERSION = "0.7.3"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -108,6 +112,135 @@ def run_cli(args, timeout=300):
     if r.returncode != 0 and r.stderr.strip():
         out["stderr"] = r.stderr.strip()[-2000:]
     return out
+
+
+# ---------------------------------------------------------------- audio daemon
+
+class _AudioDaemon:
+    """Thread-safe persistent manager for `Infinite --audio-daemon` (NDJSON stdio)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._proc = None
+        self._binary = None
+        self._stdout_q = None
+        self._stderr_tail = collections.deque(maxlen=32)
+
+    def _start_locked(self, binary):
+        self._stop_locked()
+        proc = subprocess.Popen(
+            [binary, "--audio-daemon"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        stdout_q = queue.Queue()
+        stderr_tail = collections.deque(maxlen=32)
+
+        def _pump_stdout(stream, q):
+            try:
+                for line in stream:
+                    q.put(line)
+            finally:
+                q.put(None)
+
+        def _pump_stderr(stream, tail):
+            try:
+                for line in stream:
+                    tail.append(line.rstrip("\n"))
+            except Exception:
+                pass
+
+        threading.Thread(target=_pump_stdout, args=(proc.stdout, stdout_q), daemon=True).start()
+        threading.Thread(target=_pump_stderr, args=(proc.stderr, stderr_tail), daemon=True).start()
+        self._proc = proc
+        self._binary = binary
+        self._stdout_q = stdout_q
+        self._stderr_tail = stderr_tail
+
+    def _stop_locked(self):
+        proc = self._proc
+        self._proc = None
+        self._binary = None
+        self._stdout_q = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                try:
+                    proc.stdin.write('{"op":"quit"}\n')
+                    proc.stdin.flush()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+        except Exception:
+            pass
+
+    def close(self):
+        with self._lock:
+            self._stop_locked()
+
+    def request(self, payload, timeout=300):
+        binary = find_infinite()
+        if not binary:
+            return {"ok": False, "exit_code": None,
+                    "error": "Infinite is not installed or not found. Install it from https://infinitedevices.org "
+                             "or set INFINITE_BIN to the executable."}
+        line_out = json.dumps(payload) + "\n"
+        with self._lock:
+            for attempt in range(2):
+                if self._proc is None or self._proc.poll() is not None or self._binary != binary:
+                    try:
+                        self._start_locked(binary)
+                    except Exception as e:
+                        return {"ok": False, "error": f"failed to start --audio-daemon: {e}"}
+                try:
+                    self._proc.stdin.write(line_out)
+                    self._proc.stdin.flush()
+                except Exception as e:
+                    self._stop_locked()
+                    if attempt == 0:
+                        continue
+                    return {"ok": False, "error": f"audio daemon write failed: {e}"}
+                try:
+                    raw = self._stdout_q.get(timeout=timeout)
+                except queue.Empty:
+                    tail = "\n".join(self._stderr_tail)
+                    self._stop_locked()
+                    out = {"ok": False, "exit_code": 6,
+                           "error": f"audio daemon timed out after {timeout}s"}
+                    if tail:
+                        out["stderr"] = tail[-2000:]
+                    return out
+                if raw is None:
+                    tail = "\n".join(self._stderr_tail)
+                    self._stop_locked()
+                    if attempt == 0:
+                        continue
+                    out = {"ok": False, "error": "audio daemon exited unexpectedly"}
+                    if tail:
+                        out["stderr"] = tail[-2000:]
+                    return out
+                try:
+                    return json.loads(raw)
+                except ValueError as e:
+                    self._stop_locked()
+                    return {"ok": False, "error": f"invalid JSON from audio daemon: {e}",
+                            "stdout": raw[-2000:]}
+        return {"ok": False, "error": "audio daemon request failed"}
+
+
+_audio_daemon = _AudioDaemon()
+atexit.register(_audio_daemon.close)
 
 
 # ---------------------------------------------------------------- patches
@@ -389,6 +522,10 @@ def t_audio_summary(args):
         a = ["--audio-summary", path, js]
         if args.get("wav_path"):
             a += ["--wav", _out(args, "wav_path", "audio.wav")]
+        diag_png = None
+        if args.get("diagnostic_png"):
+            diag_png = _out(args, "diagnostic_png", "diagnostic.png")
+            a += ["--diagnostic-png", diag_png]
         if args.get("output"):
             a += ["--output", args["output"]]
         if args.get("stems"):
@@ -405,6 +542,8 @@ def t_audio_summary(args):
             if args.get(k) is not None:
                 a += [f, args[k]]
         res = run_cli(a + _common(args), timeout=1800)
+        if diag_png:
+            res["diagnostic_png"] = diag_png
         try:
             with open(js) as f:
                 res["summary_file"] = json.load(f)
@@ -415,6 +554,44 @@ def t_audio_summary(args):
                 os.remove(js)
         return res
     return with_patch(args, go)
+
+
+def t_optimize_audio(args):
+    req = {"op": "optimize"}
+    if args.get("patch_file"):
+        path = os.path.abspath(os.path.expanduser(args["patch_file"]))
+        if not os.path.isfile(path):
+            return {"ok": False, "error": f"patch_file not found: {path}"}
+        req["patch_path"] = path
+    elif args.get("patch_text"):
+        req["patch_text"] = args["patch_text"]
+    else:
+        return {"ok": False, "error": "give patch_file or patch_text"}
+
+    knobs = args.get("knobs")
+    if not isinstance(knobs, list) or not knobs:
+        return {"ok": False, "error": "knobs must be a non-empty array of {node, param, min, max, init?, log?}"}
+    req["knobs"] = knobs
+
+    if args.get("target_wav"):
+        req["target_wav"] = os.path.abspath(os.path.expanduser(args["target_wav"]))
+    if args.get("target_metrics"):
+        req["target_metrics"] = args["target_metrics"]
+    if not req.get("target_wav") and not req.get("target_metrics"):
+        return {"ok": False, "error": "provide target_wav or target_metrics"}
+
+    for k in ("iterations", "duration", "start", "bpm", "sample_rate", "output"):
+        if args.get(k) is not None:
+            req[k] = args[k]
+    if args.get("out_wav"):
+        req["out_wav"] = _out(args, "out_wav", "optimized.wav")
+    if args.get("diagnostic_png"):
+        req["diagnostic_png"] = _out(args, "diagnostic_png", "optimized_diagnostic.png")
+    if args.get("out_patch"):
+        req["out_patch"] = _out(args, "out_patch", "optimized.inf")
+
+    timeout = float(args.get("timeout_seconds") or 300)
+    return _audio_daemon.request(req, timeout=timeout)
 
 
 def t_version(args):
@@ -696,7 +873,7 @@ TOOL_LIST = [
                  "category": {"type": "string", "description": "3D, AudioEffects, Compositing, Effects, Macros, Modulators, Notes, Prediction, Source, Synths, Utility."}}),
          ann("Describe Infinite nodes", True), t_describe),
     tool("infinite_write_patch", "Write and validate Infinite audiovisual patch",
-         "Create, save, or compile an Infinite patch (.inf) from raw patch text, Field math expressions, or 2D JavaScript sketches. Automatically validates the node graph and returns patch_file for rendering or analysis.",
+         "Create, save, or compile an Infinite patch (.inf) from raw patch text, Field math expressions, or 2D JavaScript sketches. Automatically validates the node graph and returns patch_file for rendering or analysis. Tip: if built-in synth or audio effect nodes don't give you the exact DSP behavior or frequency sculpting you need, you can author custom per-sample effects, polyphonic synths, or FFT spectral processors directly in the Field programming language (FieldSample, FieldSynth, FieldSpectral, FieldNotes).",
          schema(_PATCH_SRC, _GEN_SRC, _COMMON,
                 {"out_path": {"type": "string", "description": "Where to write the .inf (default: temp folder)."},
                  "validate": {"type": "boolean", "default": True}}),
@@ -738,15 +915,43 @@ TOOL_LIST = [
                  "codec": {"type": "string", "enum": ["h264", "prores4444"]},
                  "no_audio": {"type": "boolean"}, "plugin_params": {"type": "string"}}),
          ann("Render audio-reactive video", False, True), t_render),
-    tool("infinite_audio_summary", "Synthesize audio and measure audio DSP levels",
-         "Synthesize modular synthesizer audio or audio DSP effects headlessly. Renders WAV audio, measures RMS/peak levels, spectral balance, silence detection, pitch detection, note maps, timeline clips, and per-node stems without opening a GUI.",
+    tool("infinite_audio_summary", "Synthesize audio, measure DSP levels, and render Audio Vision diagnostics",
+         "Synthesize modular synthesizer audio or audio DSP effects headlessly. Renders WAV audio, measures loudness (LUFS), true/sample peaks, crest factor, stereo and low-end (<200 Hz) correlation, spectral centroid/tilt/flatness, high-frequency aliasing ratio, 6-band mix balance, actionable diagnostic flags, silence detection, tempo/onsets, note maps, timeline clips, and per-node stems without opening a GUI. Optionally renders a composite Audio Vision diagnostic PNG (spectrogram, stereo phase vectorscope, waveform + LUFS + onsets). Tip: when diagnostics reveal frequency, harmonic, or DSP limitations that stock nodes cannot fix, use Field nodes (FieldSample, FieldSynth, FieldSpectral) to modify the DSP algorithm or sculpt sound frequencies directly in the Field programming language.",
          schema(_PATCH_SRC, _GEN_SRC, _COMMON,
-                {"wav_path": {"type": "string"}, "output": {"type": "string"},
+                {"wav_path": {"type": "string"},
+                 "diagnostic_png": {"type": "string", "description": "Optional output PNG path for the composite perceptual diagnostic image (spectrogram, stereo vectorscope, waveform + LUFS + onsets)."},
+                 "output": {"type": "string"},
                  "stems": {"type": "array", "items": {"type": "string"}, "description": "Node ids to export as stems."},
                  "stems_dir": {"type": "string"}, "notes": {"type": "boolean"}, "note_map": {"type": "boolean"},
                  "timeline": {"type": "boolean"}, "duration": {"type": "number"}, "start": {"type": "number"},
                  "bpm": {"type": "number"}, "sample_rate": {"type": "integer"}}),
          ann("Measure patch audio", False, True), t_audio_summary),
+    tool("infinite_optimize_audio", "Optimize patch knobs to match a target WAV or mix metrics",
+         "Closed-loop headless audio optimization running inside a persistent `Infinite --audio-daemon` process with zero cold-start overhead. Automatically tunes 1–8 synth/effect knobs via Multi-Resolution STFT + RMS envelope timbre matching against `target_wav`, or perceptual mix-target optimization against `target_metrics` (e.g. integrated_lufs, spectral_centroid_hz, spectral_tilt_db_per_oct, crest_factor_db, mix_bands_db). Returns initial_loss, best_loss, improvement_ratio, best_knobs, elapsed_ms, and full audio_summary, and can optionally write out_wav, diagnostic_png, and out_patch.",
+         schema(_PATCH_SRC, _COMMON,
+                {"knobs": {"type": "array",
+                           "description": "Array of knobs to optimize: [{node, param, min, max, init?, log?}].",
+                           "items": {"type": "object",
+                                     "properties": {"node": {"type": ["integer", "string"]},
+                                                    "param": {"type": "string"},
+                                                    "min": {"type": "number"},
+                                                    "max": {"type": "number"},
+                                                    "init": {"type": "number"},
+                                                    "log": {"type": "boolean"}},
+                                     "required": ["node", "param", "min", "max"]}},
+                 "target_wav": {"type": "string", "description": "Optional reference WAV path for Multi-Resolution STFT timbre matching."},
+                 "target_metrics": {"type": "object", "description": "Optional target AudioSummary metrics (e.g. integrated_lufs, spectral_centroid_hz, spectral_tilt_db_per_oct, crest_factor_db, stereo_correlation, low_end_correlation, mix_bands_db)."},
+                 "iterations": {"type": "integer", "default": 30, "minimum": 1, "maximum": 200},
+                 "duration": {"type": "number", "default": 2.0},
+                 "start": {"type": "number", "default": 0.0},
+                 "bpm": {"type": "number"},
+                 "sample_rate": {"type": "integer", "default": 48000},
+                 "output": {"type": "string"},
+                 "out_wav": {"type": "string"},
+                 "diagnostic_png": {"type": "string"},
+                 "out_patch": {"type": "string"}},
+                required=("knobs",)),
+         ann("Optimize patch audio knobs", False, True, False), t_optimize_audio),
     tool("infinite_version", "Check Infinite version and headless engine status",
          "Verify the installed Infinite engine version, headless capabilities, and executable binary location.",
          schema(), ann("Infinite version and install check", True), t_version),

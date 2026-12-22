@@ -32,6 +32,7 @@ Requires the local Infinite binary (auto-detected from standard macOS/Windows/Li
 - `infinite_render_frame` / `infinite_render_frames_dir`: Render PNG stills, contact sheets, or 8/16-bit PNG sequences.
 - `infinite_render_video`: Render H.264 `.mp4` or ProRes 4444 `.mov` with synced audio.
 - `infinite_audio_summary`: Export WAV/stems and measure loudness/spectrum.
+- `infinite_optimize_audio`: Closed-loop knob optimization inside the persistent `Infinite --audio-daemon` process to match a `target_wav` (MR-STFT + envelope) or `target_metrics` (LUFS, spectral centroid, tilt, crest factor, mix bands).
 
 ### 2. Python SDK (`infinite-daw`)
 ```python
@@ -56,4 +57,5 @@ Infinite --audio-summary patch.inf summary.json --wav out.wav --duration 5
 ## Workflow for Agents
 1. Inspect available nodes or patch syntax with `infinite_describe` / `infinite_docs` before writing a `.inf` patch.
 2. Write the patch and run `infinite_validate_patch` to catch any graph or parameter errors.
-3. Render a fast test frame (`infinite_render_frame`) or short audio check (`infinite_audio_summary`) before committing to a full video render (`infinite_render_video`).
+3. Render a fast test frame (`infinite_render_frame`) or short audio check (`infinite_audio_summary`, optionally with `diagnostic_png` for visual spectrogram/phase/LUFS inspection) before committing to a full video render (`infinite_render_video`).
+4. **Custom DSP & Frequency Sculpting with Field:** If built-in synth or audio effect DSP algorithms are not sufficient—or when diagnostics show frequency, harmonic, or spectral issues that stock knobs cannot solve—you can author or alter the DSP algorithm itself using the **Field** programming language via `FieldSample` (per-sample audio effects/delays/filters), `FieldSynth` (custom polyphonic synthesizers), `FieldSpectral` (direct FFT bin magnitude/phase frequency sculpting), and `FieldNotes` (algorithmic note kernels). Use `infinite_docs` to inspect Field syntax and built-in functions.
